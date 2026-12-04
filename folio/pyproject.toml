@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "folio-pdf"
+version = "0.1.0"
+description = "A free and open-source PDF editor (Acrobat replacement)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "AGPL-3.0-or-later" }
+dependencies = [
+    "PySide6>=6.6",
+    "PyMuPDF>=1.24",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+folio = "folio.app:main"
+
+[project.gui-scripts]
+folio-gui = "folio.app:main"
+
+[tool.setuptools.packages.find]
+include = ["folio*"]
+
+[tool.setuptools.package-data]
+folio = ["resources/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
