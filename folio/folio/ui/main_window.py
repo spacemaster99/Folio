@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QRectF, QSettings, Qt
-from PySide6.QtGui import QAction, QActionGroup, QIcon, QImage, QKeySequence, QPainter
+from PySide6.QtCore import QSettings, Qt, QUrl
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QDockWidget, QFileDialog, QFormLayout,
     QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox, QSpinBox,
@@ -13,7 +13,12 @@ from PySide6.QtWidgets import (
 )
 
 from folio import __version__
-from folio.engine import PasswordRequired, Rect, new_document, open_document
+from folio.engine import (
+    PasswordRequired, Rect, combine_files, new_document, open_document, pdf_page_count,
+)
+from folio.ui.dialogs import (
+    CombineDialog, PageNumbersDialog, ProtectDialog, ReplacePagesDialog, WatermarkDialog,
+)
 from folio.ui.page_view import PageView, Tool
 from folio.ui.panels import CommentsPanel, FormsPanel, ThumbnailPanel
 from folio.ui.session import DocumentSession
@@ -104,6 +109,10 @@ class MainWindow(QMainWindow):
         self.act_save = A("&Save", self.save, QKeySequence.Save, SP.SP_DialogSaveButton)
         self.act_save_as = A("Save &As…", self.save_as, QKeySequence.SaveAs)
         self.act_print = A("&Print…", self.print_document, QKeySequence.Print)
+        self.act_combine = A("Co&mbine Files…", self.combine_dialog,
+                             tip="Combine several PDFs into one new document")
+        self.act_protect = A("Pro&tect…", self.protect_dialog, "Ctrl+Shift+P",
+                             tip="Add or remove a password and restrictions")
         self.act_props = A("Document P&roperties…", self.edit_properties, "Ctrl+D")
         self.act_close = A("&Close", self.close_document, QKeySequence.Close)
         self.act_quit = A("&Quit", self.close, QKeySequence.Quit)
@@ -135,6 +144,10 @@ class MainWindow(QMainWindow):
         self.act_blank = A("Insert &Blank Page", self.insert_blank)
         self.act_insert_pdf = A("&Insert Pages from File…", self.insert_from_file)
         self.act_extract = A("E&xtract Pages…", self.extract_pages)
+        self.act_replace = A("Re&place Pages…", self.replace_pages,
+                             tip="Replace pages with pages from another PDF")
+        self.act_page_numbers = A("Add Page &Numbers…", self.page_numbers_dialog)
+        self.act_watermark = A("Add &Watermark…", self.watermark_dialog)
         self.act_prev_page = A("Previous Page", lambda: self.view.go_to_page(self.view.current_page() - 1), "PgUp")
         self.act_next_page = A("Next Page", lambda: self.view.go_to_page(self.view.current_page() + 1), "PgDown")
 
@@ -153,17 +166,19 @@ class MainWindow(QMainWindow):
             self.act_apply_redactions, self.act_zoom_in, self.act_zoom_out, self.act_actual,
             self.act_fit_width, self.act_fit_page, self.act_rot_left, self.act_rot_right,
             self.act_del_pages, self.act_blank, self.act_insert_pdf, self.act_extract,
+            self.act_replace, self.act_page_numbers, self.act_watermark, self.act_protect,
             self.act_prev_page, self.act_next_page, *self.tool_actions.values(),
         ]
         self.thumbs.context_actions = [self.act_rot_left, self.act_rot_right, None,
-                                       self.act_blank, self.act_insert_pdf, self.act_extract,
-                                       None, self.act_del_pages]
+                                       self.act_blank, self.act_insert_pdf, self.act_replace,
+                                       self.act_extract, None, self.act_del_pages]
 
     def _build_menus(self) -> None:
         mb = self.menuBar()
         m = mb.addMenu("&File")
-        for a in (self.act_new, self.act_open, None, self.act_save, self.act_save_as, None,
-                  self.act_print, self.act_props, None, self.act_close, self.act_quit):
+        for a in (self.act_new, self.act_open, self.act_combine, None, self.act_save,
+                  self.act_save_as, None, self.act_print, self.act_props, self.act_protect, None,
+                  self.act_close, self.act_quit):
             m.addSeparator() if a is None else m.addAction(a)
         m = mb.addMenu("&Edit")
         for a in (self.act_undo, self.act_redo, None, self.act_copy, self.act_edit_annot,
@@ -180,7 +195,8 @@ class MainWindow(QMainWindow):
             m.addAction(d.toggleViewAction())
         m = mb.addMenu("&Pages")
         for a in (self.act_rot_left, self.act_rot_right, None, self.act_blank,
-                  self.act_insert_pdf, self.act_extract, None, self.act_del_pages):
+                  self.act_insert_pdf, self.act_replace, self.act_extract, None,
+                  self.act_page_numbers, self.act_watermark, None, self.act_del_pages):
             m.addSeparator() if a is None else m.addAction(a)
         m = mb.addMenu("&Tools")
         for a in self.tool_actions.values():
@@ -232,6 +248,8 @@ class MainWindow(QMainWindow):
 
     def _build_statusbar(self) -> None:
         sb = self.statusBar()
+        self.lock_label = QLabel()
+        sb.addPermanentWidget(self.lock_label)
         self.page_spin = QSpinBox()
         self.page_spin.setMinimum(1)
         self.page_spin.setKeyboardTracking(False)
@@ -248,6 +266,7 @@ class MainWindow(QMainWindow):
         v.status_message.connect(lambda m: self.statusBar().showMessage(m, 5000))
         v.annotation_selected.connect(self._on_annot_selected)
         v.field_clicked.connect(self._on_field_clicked)
+        v.external_link.connect(self._open_external_link)
         self.thumbs.page_activated.connect(v.go_to_page)
         self.thumbs.page_moved.connect(self.move_page)
         self.comments.annotation_activated.connect(self._goto_annotation)
@@ -306,6 +325,9 @@ class MainWindow(QMainWindow):
         self.act_redo.setToolTip(f"Redo {text}".strip())
 
     def _update_title(self, *_) -> None:
+        prot = self.session.document.protection() if self.session else None
+        self.lock_label.setText("🔒 Protected" if prot else "")
+        self.lock_label.setToolTip(prot or "")
         if self.session is None:
             self.setWindowTitle("Folio")
             return
@@ -321,6 +343,7 @@ class MainWindow(QMainWindow):
         self.page_total.setText(f"of {n}" if n else "")
 
     def _on_doc_changed(self, structural: bool) -> None:
+        self._update_title()
         if structural:
             self._update_page_widgets()
         if self._search_term:
@@ -413,27 +436,27 @@ class MainWindow(QMainWindow):
 
     def print_document(self) -> None:
         from PySide6.QtPrintSupport import QPrintDialog, QPrinter
-        printer = QPrinter(QPrinter.HighResolution)
-        dlg = QPrintDialog(printer, self)
+
+        from folio.ui.printing import print_pages, suggested_orientation
         doc = self.session.document
+        printer = QPrinter(QPrinter.HighResolution)
+        printer.setPageOrientation(suggested_orientation(doc, range(doc.page_count)))
+        printer.setDocName(os.path.basename(self.session.path or "Untitled.pdf"))
+        dlg = QPrintDialog(printer, self)
         dlg.setMinMax(1, doc.page_count)
+        dlg.setOption(QPrintDialog.PrintCurrentPage, True)
         if dlg.exec() != QDialog.Accepted:
             return
-        first, last = printer.fromPage() or 1, printer.toPage() or doc.page_count
-        dpi = min(printer.resolution(), 300)
-        painter = QPainter(printer)
+        if printer.printRange() == QPrinter.PageRange:
+            pages = range(printer.fromPage() - 1, printer.toPage())
+        elif printer.printRange() == QPrinter.CurrentPage:
+            pages = [self.view.current_page()]
+        else:
+            pages = range(doc.page_count)
         try:
-            for i in range(first - 1, last):
-                if i > first - 1:
-                    printer.newPage()
-                r = doc.render(i, dpi / 72)
-                img = QImage(r.samples, r.width, r.height, r.stride, QImage.Format_RGB888)
-                target = QRectF(painter.viewport())
-                scale = min(target.width() / img.width(), target.height() / img.height())
-                w, h = img.width() * scale, img.height() * scale
-                painter.drawImage(QRectF((target.width() - w) / 2, (target.height() - h) / 2, w, h), img)
-        finally:
-            painter.end()
+            print_pages(doc, printer, list(pages))
+        except Exception as exc:
+            QMessageBox.warning(self, "Print", str(exc))
 
     def edit_properties(self) -> None:
         meta = self.session.document.metadata()
@@ -455,6 +478,77 @@ class MainWindow(QMainWindow):
             new = {k: e.text() for k, e in edits.items()}
             if any(new[k] != meta.get(k, "") for k in new):
                 self.session.apply("Edit properties", lambda d: d.set_metadata(new))
+
+    def _with_password(self, path: str, fn):
+        """Run fn(password) and ask for a password if `path` is protected.
+
+        Returns fn's result, or None if the user cancelled or it failed.
+        """
+        password = None
+        while True:
+            try:
+                return fn(password)
+            except PasswordRequired:
+                password, ok = QInputDialog.getText(
+                    self, "Password required",
+                    f"“{os.path.basename(path)}” is protected.\n"
+                    + ("Wrong password — try again:" if password else "Password:"),
+                    QLineEdit.Password)
+                if not ok:
+                    return None
+            except Exception as exc:
+                QMessageBox.warning(self, "Folio", str(exc))
+                return None
+
+    def combine_dialog(self, initial: list[str] | None = None) -> None:
+        start = self.settings.value("last_dir", os.path.expanduser("~"))
+        dlg = CombineDialog(start, initial, self)
+        if dlg.exec() != QDialog.Accepted or not self._maybe_save():
+            return
+        passwords: dict[str, str] = {}
+        doc = None
+        while doc is None:
+            try:
+                doc = combine_files(dlg.paths(), passwords)
+            except PasswordRequired as exc:
+                path = str(exc)
+                pw, ok = QInputDialog.getText(
+                    self, "Password required",
+                    f"“{os.path.basename(path)}” is protected.\n"
+                    + ("Wrong password — try again:" if path in passwords else "Password:"),
+                    QLineEdit.Password)
+                if not ok:
+                    return
+                passwords[path] = pw
+            except Exception as exc:
+                QMessageBox.warning(self, "Combine Files", str(exc))
+                return
+        self._set_session(DocumentSession(doc))
+        self.statusBar().showMessage(
+            f"Combined {len(dlg.paths())} files into {doc.page_count} pages. "
+            "Use Save As to name the new file.", 8000)
+        self._update_title()
+
+    def protect_dialog(self) -> None:
+        dlg = ProtectDialog(self.session.document.protection(), self)
+        result = dlg.exec()
+        if result == ProtectDialog.REMOVE:
+            self._run("Remove protection", lambda d: d.unprotect(), structural=False)
+        elif result == QDialog.Accepted:
+            open_pw, owner_pw, allow = dlg.values()
+            self._run("Protect document", lambda d: d.protect(open_pw, owner_pw, allow),
+                      structural=False)
+            self.statusBar().showMessage("Protection is applied when you save.", 6000)
+        self._update_title()
+
+    def _open_external_link(self, target: str) -> None:
+        if QMessageBox.question(
+                self, "Open link",
+                f"This link opens:\n\n{target}\n\nOpen it?") != QMessageBox.Yes:
+            return
+        url = QUrl(target) if "://" in target or target.startswith("mailto:") else \
+            QUrl.fromLocalFile(os.path.join(os.path.dirname(self.session.path or ""), target))
+        QDesktopServices.openUrl(url)
 
     # ---- page commands ----------------------------------------------------------
     def _target_pages(self) -> list[int]:
@@ -493,7 +587,8 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, "Insert pages from", "", PDF_FILTER)
         if path:
             at = self.view.current_page() + 1
-            n = self._run("Insert pages", lambda d: d.insert_pdf(path, at))
+            n = self._with_password(path, lambda pw: self.session.apply(
+                "Insert pages", lambda d: d.insert_pdf(path, at, pw), structural=True))
             if n:
                 self.statusBar().showMessage(f"Inserted {n} page(s) after page {at}", 5000)
 
@@ -508,6 +603,49 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(f"Wrote {len(pages)} page(s) to {path}", 5000)
             except Exception as exc:
                 QMessageBox.warning(self, "Folio", str(exc))
+
+    def replace_pages(self) -> None:
+        start = self.settings.value("last_dir", os.path.expanduser("~"))
+        path, _ = QFileDialog.getOpenFileName(self, "Replace pages with pages from", start,
+                                              PDF_FILTER)
+        if not path:
+            return
+        found = {}
+
+        def count(pw):
+            found["pw"] = pw
+            return pdf_page_count(path, pw)
+        other_count = self._with_password(path, count)
+        if not other_count:
+            return
+        pages = self._target_pages()
+        dlg = ReplacePagesDialog(self.session.document.page_count, pages[0], pages[-1],
+                                 path, other_count, self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        first, last, src_first, src_last = dlg.values()
+        pw = found.get("pw")
+        n = self._run("Replace pages", lambda d: d.replace_pages(
+            first, last, path, src_first, src_last, pw))
+        if n:
+            self.view.go_to_page(first)
+            self.statusBar().showMessage(
+                f"Replaced pages {first + 1}–{last + 1} with {n} page(s) from "
+                f"{os.path.basename(path)}", 6000)
+
+    def page_numbers_dialog(self) -> None:
+        dlg = PageNumbersDialog(self.session.document.page_count,
+                                self.thumbs.selected_pages(), self)
+        if dlg.exec() == QDialog.Accepted:
+            v = dlg.values()
+            self._run("Add page numbers", lambda d: d.add_page_numbers(**v), structural=False)
+
+    def watermark_dialog(self) -> None:
+        dlg = WatermarkDialog(self.session.document.page_count,
+                              self.thumbs.selected_pages(), self)
+        if dlg.exec() == QDialog.Accepted:
+            v = dlg.values()
+            self._run("Add watermark", lambda d: d.add_watermark(**v), structural=False)
 
     def apply_redactions(self) -> None:
         doc = self.session.document
@@ -647,10 +785,12 @@ class MainWindow(QMainWindow):
             event.acceptProposedAction()
 
     def dropEvent(self, event) -> None:
-        for u in event.mimeData().urls():
-            if u.toLocalFile().lower().endswith(".pdf"):
-                self.open_path(u.toLocalFile())
-                break
+        pdfs = [u.toLocalFile() for u in event.mimeData().urls()
+                if u.toLocalFile().lower().endswith(".pdf")]
+        if len(pdfs) == 1:
+            self.open_path(pdfs[0])
+        elif len(pdfs) > 1:
+            self.combine_dialog(pdfs)
 
     def closeEvent(self, event) -> None:
         if self._maybe_save():

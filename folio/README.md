@@ -9,12 +9,17 @@ Folio is written in Python. It uses [PySide6](https://doc.qt.io/qtforpython-6/) 
 | Area | Features |
 |---|---|
 | Viewing | Continuous scroll, zoom (Ctrl+wheel, fit width/page), page thumbnails, page number box, Find with highlighted matches |
-| Pages | Drag thumbnails to reorder, rotate, delete, insert blank pages, insert pages from another PDF, extract pages to a new PDF |
+| Pages | Drag thumbnails to reorder, rotate, delete, insert blank pages, insert pages from another PDF, **replace pages** with pages from another PDF, extract pages to a new PDF |
+| Combine | **File ▸ Combine Files** merges several PDFs, in an order you choose, into a new document (or drop several PDFs on the window) |
+| Stamps | **Page numbers** (format, position, start number, page range) and **text watermarks** (angle, color, opacity, in front of or behind content). Both read upright on rotated pages |
+| Security | **File ▸ Protect**: AES-256 password to open, and/or restrictions (printing, copying, editing…) with a permissions password. Protected files you open stay protected when saved |
+| Links | Existing links are kept through every edit, and you can click them: internal links jump to the page, web links open after you confirm |
 | Markup | Highlight, underline, strikethrough (drag over text), sticky notes, text boxes, rectangles, ellipses, freehand drawing, placing images |
 | Comments | A side panel lists every annotation. Click one to jump to it. Double-click to edit its text; Delete removes it |
 | Forms | Fill text fields, checkboxes, radio buttons, combo boxes and list boxes. Fields are tinted on the page, and clicking one moves focus to its editor |
 | Redaction | Mark areas, then **Edit ▸ Apply Redactions** removes the content underneath for good, not just covering it |
-| Other | Undo/redo for every edit, text selection and copy, password-protected PDFs, document properties, printing, drag and drop to open, safe saving (writes a temp file and swaps it in) |
+| Printing | Pages that don't match the paper's orientation are turned to fill the sheet (like Acrobat's auto portrait/landscape) |
+| Other | Undo/redo for every edit, text selection and copy, opening password-protected PDFs, document properties, drag and drop to open, safe saving (writes a temp file and swaps it in) |
 
 ## Run it
 
@@ -59,7 +64,7 @@ Packaging files:
 QT_QPA_PLATFORM=offscreen pytest
 ```
 
-There are 29 tests. The engine tests cover every document operation, including coordinates on rotated pages. The UI tests drive the real window with mouse events to draw, highlight, select, delete, reorder pages, fill forms, search, undo and save.
+There are 88 tests. The engine tests cover every document operation, including coordinates on rotated pages. The UI tests drive the real window with mouse events to draw, highlight, select, delete, reorder pages, fill forms, search, undo and save.
 
 ## Architecture
 

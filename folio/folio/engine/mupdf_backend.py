@@ -6,16 +6,38 @@ backend makes the distributed application AGPL as well.
 
 from __future__ import annotations
 
+import json
 import os
+import secrets
 import tempfile
 from typing import Sequence
 
 import pymupdf
 
+import math
+
 from .base import (
-    Annotation, AnnotKind, Color, Document, FieldType, FormField,
-    PasswordRequired, Rect, RenderedPage, Word,
+    PERMISSIONS, Annotation, AnnotKind, Color, Document, FieldType, FormField,
+    Link, PasswordRequired, Position, Rect, RenderedPage, Word,
 )
+
+_PERM_FLAGS = {
+    "print": pymupdf.PDF_PERM_PRINT | pymupdf.PDF_PERM_PRINT_HQ,
+    "copy": pymupdf.PDF_PERM_COPY,
+    "modify": pymupdf.PDF_PERM_MODIFY,
+    "annotate": pymupdf.PDF_PERM_ANNOTATE,
+    "forms": pymupdf.PDF_PERM_FORM,
+    "assemble": pymupdf.PDF_PERM_ASSEMBLE,
+}
+
+
+def _open_other(path: str, password: str | None) -> pymupdf.Document:
+    """Open a second PDF (to insert/replace/combine), unlocking it if needed."""
+    other = pymupdf.open(path)
+    if other.needs_pass and not (password and other.authenticate(password)):
+        other.close()
+        raise PasswordRequired(path)
+    return other
 
 _ANNOT_KINDS = {
     "Highlight": AnnotKind.HIGHLIGHT,
@@ -46,11 +68,21 @@ _DEFAULT_MARKUP_COLORS: dict[AnnotKind, Color] = {
 }
 
 
+def pdf_page_count(path: str, password: str | None = None) -> int:
+    other = _open_other(path, password)
+    try:
+        return other.page_count
+    finally:
+        other.close()
+
+
 class MuPDFDocument(Document):
     def __init__(self, path: str | None = None, password: str | None = None,
                  data: bytes | None = None):
         self.path = path
-        self._password = password
+        # Passwords known for this document. Kept so that undo/redo can reopen
+        # snapshots taken before and after protection was added or changed.
+        self._passwords: list[str] = [password] if password else []
         if data is None and path is not None:
             # Read the file into memory instead of letting MuPDF keep it open.
             # On Windows an open file can't be replaced, so "Save" over the
@@ -61,7 +93,11 @@ class MuPDFDocument(Document):
             self._doc = pymupdf.open("pdf", data)
         else:
             self._doc = pymupdf.open()
+        had_open_password = bool(self._doc.needs_pass)
         self._unlock()
+        # Encryption to write on save. MuPDF decrypts documents in memory and
+        # would save them unprotected, so Folio tracks this itself.
+        self._security = self._detect_security(had_open_password)
         self._dirty = False
         self.author = os.environ.get("USER", "")
 
@@ -72,10 +108,55 @@ class MuPDFDocument(Document):
         doc._dirty = False
         return doc
 
+    @classmethod
+    def combine(cls, paths: Sequence[str], passwords: dict[str, str]) -> "MuPDFDocument":
+        if not paths:
+            raise ValueError("no files to combine")
+        doc = cls()
+        for path in paths:
+            other = _open_other(path, passwords.get(path))
+            try:
+                doc._doc.insert_pdf(other)
+            finally:
+                other.close()
+        doc._dirty = True
+        return doc
+
     def _unlock(self) -> None:
-        if self._doc.needs_pass:
-            if not self._password or not self._doc.authenticate(self._password):
-                raise PasswordRequired(self.path or "document")
+        if not self._doc.needs_pass:
+            return
+        for pw in self._passwords:
+            if self._doc.authenticate(pw):
+                return
+        raise PasswordRequired(self.path or "document")
+
+    def _detect_security(self, had_open_password: bool) -> dict | None:
+        if self._doc.xref_get_key(-1, "Encrypt")[0] == "null":
+            return None
+        kind, value = self._doc.xref_get_key(-1, "Encrypt/P")
+        perms = int(value) if kind == "int" else -1
+        user, owner = "", None
+        for pw in self._passwords:
+            result = self._doc.authenticate(pw)
+            if result & 4:
+                owner = pw
+            if result & 2:
+                user = pw
+        if had_open_password and not user:
+            # Opened with the owner password; the original open password can't
+            # be recovered, so the owner password becomes the open password too.
+            user = owner or ""
+        # Unknown owner password: keep the file's restrictions by locking them
+        # with a random owner password nobody knows (as before, effectively).
+        return {"user": user, "owner": owner or secrets.token_hex(16),
+                "perms": perms, "owner_known": owner is not None}
+
+    def _encryption_args(self) -> dict:
+        sec = self._security
+        if sec is None:
+            return {"encryption": pymupdf.PDF_ENCRYPT_NONE}
+        return {"encryption": pymupdf.PDF_ENCRYPT_AES_256, "owner_pw": sec["owner"],
+                "user_pw": sec["user"], "permissions": sec["perms"]}
 
     # ---- coordinate helpers ---------------------------------------------
     def _page(self, index: int) -> pymupdf.Page:
@@ -115,7 +196,7 @@ class MuPDFDocument(Document):
         fd, tmp = tempfile.mkstemp(suffix=".pdf", dir=os.path.dirname(target))
         os.close(fd)
         try:
-            self._doc.save(tmp, garbage=3, deflate=True)
+            self._doc.save(tmp, garbage=3, deflate=True, **self._encryption_args())
             os.replace(tmp, target)
         except BaseException:
             if os.path.exists(tmp):
@@ -131,14 +212,25 @@ class MuPDFDocument(Document):
     def modified(self) -> bool:
         return self._dirty
 
+    _SNAP_MAGIC = b"FOLIO-SNAPSHOT-1\n"
+
     def snapshot(self) -> bytes:
-        return self._doc.tobytes()
+        # Unencrypted PDF bytes plus the protection settings, so undo/redo
+        # also covers adding or removing a password.
+        header = json.dumps(self._security).encode() + b"\n"
+        return self._SNAP_MAGIC + header + self._doc.tobytes()
 
     def restore(self, data: bytes) -> None:
+        if data.startswith(self._SNAP_MAGIC):
+            header, _, pdf = data[len(self._SNAP_MAGIC):].partition(b"\n")
+            security = json.loads(header)
+        else:
+            pdf, security = data, self._security
         old = self._doc
-        self._doc = pymupdf.open("pdf", data)
+        self._doc = pymupdf.open("pdf", pdf)
         self._unlock()
         old.close()
+        self._security = security
         self._touch()
 
     # ---- pages -----------------------------------------------------------
@@ -194,11 +286,36 @@ class MuPDFDocument(Document):
                            width=width, height=height)
         self._touch()
 
-    def insert_pdf(self, path: str, at: int | None = None) -> int:
-        with pymupdf.open(path) as other:
+    def insert_pdf(self, path: str, at: int | None = None,
+                   password: str | None = None) -> int:
+        other = _open_other(path, password)
+        try:
             count = other.page_count
             start = -1 if at is None or at >= self.page_count else at
             self._doc.insert_pdf(other, start_at=start)
+        finally:
+            other.close()
+        self._touch()
+        return count
+
+    def replace_pages(self, first: int, last: int, path: str,
+                      src_first: int = 0, src_last: int | None = None,
+                      password: str | None = None) -> int:
+        if not 0 <= first <= last < self.page_count:
+            raise IndexError(f"pages {first + 1}-{last + 1} are not in this document")
+        other = _open_other(path, password)
+        try:
+            if src_last is None:
+                src_last = other.page_count - 1
+            if not 0 <= src_first <= src_last < other.page_count:
+                raise IndexError(f"the other file has pages 1-{other.page_count}")
+            count = src_last - src_first + 1
+            # Insert first, then delete, so the document never has zero pages.
+            self._doc.insert_pdf(other, from_page=src_first, to_page=src_last,
+                                 start_at=first)
+        finally:
+            other.close()
+        self._doc.delete_pages(from_page=first + count, to_page=last + count)
         self._touch()
         return count
 
@@ -211,6 +328,115 @@ class MuPDFDocument(Document):
             out.save(path, garbage=3, deflate=True)
         finally:
             out.close()
+
+    # ---- stamping ----------------------------------------------------------
+    def _place_text(self, page: pymupdf.Page, text: str, x: float, y: float,
+                    fontsize: float, color: Color, angle: float = 0,
+                    opacity: float = 1, behind: bool = False) -> None:
+        """Write text whose baseline starts at display point (x, y).
+
+        The text reads upright on screen at `angle` degrees (counter-clockwise),
+        whatever the page's own rotation is.
+        """
+        p = pymupdf.Point(x, y) * page.derotation_matrix
+        page.insert_text(
+            p, text, fontsize=fontsize, fontname="helv", color=color,
+            rotate=page.rotation, fill_opacity=opacity, overlay=not behind,
+            morph=(p, pymupdf.Matrix(angle)) if angle else None)
+
+    def add_page_numbers(self, indices: Sequence[int], template: str = "{n}",
+                         position: Position | None = None, start: int = 1,
+                         fontsize: float = 10, margin: float = 28,
+                         color: Color = (0, 0, 0)) -> None:
+        position = Position(position or Position.BOTTOM_CENTER)
+        idx = sorted(set(indices))
+        total = start + len(idx) - 1
+        for n, i in enumerate(idx, start=start):
+            page = self._page(i)
+            w, h = self.page_size(i)
+            text = template.format(n=n, total=total)
+            width = pymupdf.get_text_length(text, fontname="helv", fontsize=fontsize)
+            col = position.value.split("-")[1]
+            x = {"left": margin, "center": (w - width) / 2, "right": w - margin - width}[col]
+            y = margin + fontsize * 0.8 if position.value.startswith("top") else h - margin
+            self._place_text(page, text, x, y, fontsize, color)
+        self._touch()
+
+    def add_watermark(self, indices: Sequence[int], text: str,
+                      fontsize: float | None = None, angle: float = 45,
+                      color: Color = (0.5, 0.5, 0.5), opacity: float = 0.25,
+                      behind: bool = False) -> None:
+        if not text.strip():
+            raise ValueError("watermark text is empty")
+        rad = math.radians(angle)
+        ux, uy = math.cos(rad), -math.sin(rad)      # reading direction on screen
+        nx, ny = math.sin(rad), math.cos(rad)       # "down" relative to the text
+        unit = pymupdf.get_text_length(text, fontname="helv", fontsize=1)
+        for i in sorted(set(indices)):
+            page = self._page(i)
+            w, h = self.page_size(i)
+            fs = fontsize
+            if fs is None:  # as big as fits along the diagonal, with a margin
+                limits = [w / abs(ux) if abs(ux) > 1e-6 else math.inf,
+                          h / abs(uy) if abs(uy) > 1e-6 else math.inf]
+                fs = max(8.0, min(200.0, 0.75 * min(limits) / unit))
+            length = unit * fs
+            cx, cy = w / 2, h / 2
+            # Start of the baseline so the text's middle sits at the page centre.
+            x = cx - ux * length / 2 + nx * fs * 0.35
+            y = cy - uy * length / 2 + ny * fs * 0.35
+            self._place_text(page, text, x, y, fs, color, angle, opacity, behind)
+        self._touch()
+
+    # ---- links ---------------------------------------------------------------
+    def links(self, index: int) -> list[Link]:
+        page = self._page(index)
+        out = []
+        for ln in page.get_links():
+            rect = self._to_display(page, ln["from"])
+            kind = ln.get("kind")
+            if kind in (pymupdf.LINK_GOTO, pymupdf.LINK_NAMED) and ln.get("page", -1) >= 0:
+                out.append(Link(rect, page=ln["page"]))
+            elif kind == pymupdf.LINK_URI and ln.get("uri"):
+                out.append(Link(rect, uri=ln["uri"]))
+            elif kind in (pymupdf.LINK_LAUNCH, pymupdf.LINK_GOTOR) and ln.get("file"):
+                out.append(Link(rect, uri=ln["file"]))
+        return out
+
+    # ---- security ------------------------------------------------------------
+    def protection(self) -> str | None:
+        sec = self._security
+        if sec is None:
+            return None
+        parts = ["AES-256 encryption"]
+        parts.append("password needed to open" if sec["user"] else "opens without a password")
+        all_flags = 0
+        for flag in _PERM_FLAGS.values():
+            all_flags |= flag
+        if sec["perms"] & all_flags != all_flags:
+            blocked = [n for n, f in _PERM_FLAGS.items() if not sec["perms"] & f]
+            parts.append("restricted: no " + ", ".join(blocked))
+        return "; ".join(parts)
+
+    def protect(self, open_password: str = "", owner_password: str = "",
+                allow: Sequence[str] = ()) -> None:
+        unknown = set(allow) - set(PERMISSIONS)
+        if unknown:
+            raise ValueError(f"unknown permissions: {', '.join(sorted(unknown))}")
+        owner = owner_password or open_password
+        if not owner:
+            raise ValueError("set a password to open the file, a password for "
+                             "restrictions, or both")
+        perms = pymupdf.PDF_PERM_ACCESSIBILITY  # screen readers always allowed
+        for name in allow:
+            perms |= _PERM_FLAGS[name]
+        self._security = {"user": open_password, "owner": owner, "perms": perms,
+                          "owner_known": True}
+        self._touch()
+
+    def unprotect(self) -> None:
+        self._security = None
+        self._touch()
 
     # ---- text ------------------------------------------------------------
     def words(self, index: int) -> list[Word]:

@@ -105,6 +105,26 @@ class Word:
 
 
 @dataclass(frozen=True)
+class Link:
+    rect: Rect
+    uri: str = ""            # web address or file, for external links
+    page: int = -1           # target page index, for links inside the document
+
+
+class Position(str, Enum):
+    TOP_LEFT = "top-left"
+    TOP_CENTER = "top-center"
+    TOP_RIGHT = "top-right"
+    BOTTOM_LEFT = "bottom-left"
+    BOTTOM_CENTER = "bottom-center"
+    BOTTOM_RIGHT = "bottom-right"
+
+
+# Permission names accepted by Document.protect()
+PERMISSIONS = ("print", "copy", "modify", "annotate", "forms", "assemble")
+
+
+@dataclass(frozen=True)
 class RenderedPage:
     """An RGB888 bitmap of a rendered page."""
     width: int
@@ -171,12 +191,60 @@ class Document(ABC):
     def insert_blank_page(self, at: int, width: float = 612, height: float = 792) -> None: ...
 
     @abstractmethod
-    def insert_pdf(self, path: str, at: int | None = None) -> int:
+    def insert_pdf(self, path: str, at: int | None = None,
+                   password: str | None = None) -> int:
         """Insert all pages of another PDF. Returns the number of pages added."""
 
     @abstractmethod
     def extract_pages(self, indices: Sequence[int], path: str) -> None:
         """Write the given pages to a new PDF file."""
+
+    @abstractmethod
+    def replace_pages(self, first: int, last: int, path: str,
+                      src_first: int = 0, src_last: int | None = None,
+                      password: str | None = None) -> int:
+        """Replace pages first..last (inclusive) with pages from another PDF.
+
+        Returns the number of pages inserted.
+        """
+
+    # ---- stamping ----------------------------------------------------------
+    @abstractmethod
+    def add_page_numbers(self, indices: Sequence[int], template: str = "{n}",
+                         position: "Position" = None, start: int = 1,
+                         fontsize: float = 10, margin: float = 28,
+                         color: Color = (0, 0, 0)) -> None:
+        """Stamp page numbers. `template` may use {n} and {total}."""
+
+    @abstractmethod
+    def add_watermark(self, indices: Sequence[int], text: str,
+                      fontsize: float | None = None, angle: float = 45,
+                      color: Color = (0.5, 0.5, 0.5), opacity: float = 0.25,
+                      behind: bool = False) -> None:
+        """Stamp text across the middle of pages. fontsize=None fits the page."""
+
+    # ---- links ---------------------------------------------------------------
+    @abstractmethod
+    def links(self, index: int) -> list["Link"]: ...
+
+    # ---- security --------------------------------------------------------------
+    @abstractmethod
+    def protection(self) -> str | None:
+        """Description of the current encryption, or None if unprotected."""
+
+    @abstractmethod
+    def protect(self, open_password: str = "", owner_password: str = "",
+                allow: Sequence[str] = ()) -> None:
+        """Encrypt with AES-256.
+
+        open_password: needed to open the file ("" = anyone can open it).
+        owner_password: needed to change restrictions (defaults to open_password).
+        allow: permission names from PERMISSIONS that stay allowed.
+        """
+
+    @abstractmethod
+    def unprotect(self) -> None:
+        """Remove encryption and restrictions."""
 
     # ---- text ------------------------------------------------------------
     @abstractmethod

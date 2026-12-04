@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QInputDialog, QMessageBox,
 )
 
-from folio.engine import Annotation, AnnotKind, FormField, Rect, Word
+from folio.engine import Annotation, AnnotKind, FormField, Link, Rect, Word
 from folio.ui.session import DocumentSession
 
 PAGE_GAP = 16.0
@@ -81,6 +81,7 @@ class PageItem(QGraphicsItem):
 class PageView(QGraphicsView):
     annotation_selected = Signal(int, int)    # page, annot id (-1 = none)
     field_clicked = Signal(int, int)          # page, field id
+    external_link = Signal(str)               # web address or file to open
     current_page_changed = Signal(int)
     zoom_changed = Signal(float)
     status_message = Signal(str)
@@ -106,6 +107,7 @@ class PageView(QGraphicsView):
         self._words: dict[int, list[Word]] = {}
         self._annots: dict[int, list[Annotation]] = {}
         self._fields: dict[int, list[FormField]] = {}
+        self._links: dict[int, list[Link]] = {}
 
         self.selected_annot: tuple[int, int] | None = None
         self.text_selection: tuple[int, list[Word]] | None = None
@@ -162,6 +164,7 @@ class PageView(QGraphicsView):
         self._words.clear()
         self._annots.clear()
         self._fields.clear()
+        self._links.clear()
 
     def refresh(self, structural: bool = False) -> None:
         if structural:
@@ -206,6 +209,23 @@ class PageView(QGraphicsView):
         if i not in self._annots:
             self._annots[i] = self.session.document.annotations(i)
         return self._annots[i]
+
+    def links(self, i: int) -> list[Link]:
+        if i not in self._links:
+            self._links[i] = self.session.document.links(i)
+        return self._links[i]
+
+    def _link_at(self, page: int, p: QPointF) -> Link | None:
+        for link in self.links(page):
+            if link.rect.contains_point(p.x(), p.y()):
+                return link
+        return None
+
+    def follow_link(self, link: Link) -> None:
+        if link.page >= 0:
+            self.go_to_page(link.page)
+        elif link.uri:
+            self.external_link.emit(link.uri)
 
     def fields(self, i: int) -> list[FormField]:
         if i not in self._fields:
@@ -357,6 +377,10 @@ class PageView(QGraphicsView):
             field = self._field_at(page, p)
             if field is not None:
                 self.field_clicked.emit(page, field.id)
+                return
+            link = self._link_at(page, p)
+            if link is not None:
+                self.follow_link(link)
             return
 
         if self.tool == Tool.NOTE:
@@ -377,6 +401,8 @@ class PageView(QGraphicsView):
 
     def mouseMoveEvent(self, event) -> None:
         if self._drag_page is None:
+            if self.tool == Tool.SELECT and self.session is not None:
+                self._hover(event.position().toPoint())
             return super().mouseMoveEvent(event)
         p = self._local_on(self._drag_page, event.position().toPoint())
         self._drag_now = p
@@ -387,6 +413,18 @@ class PageView(QGraphicsView):
             words = self._words_between(self._drag_page, self._drag_start, p)
             self.text_selection = (self._drag_page, words) if words else None
         self.viewport().update()
+
+    def _hover(self, view_pos) -> None:
+        hit = self._hit(view_pos)
+        link = self._link_at(hit[0].index, hit[1]) if hit else None
+        if link is not None and self._annot_at(hit[0].index, hit[1]) is None:
+            self.viewport().setCursor(Qt.PointingHandCursor)
+            tip = f"Go to page {link.page + 1}" if link.page >= 0 else link.uri
+            if self.viewport().toolTip() != tip:
+                self.viewport().setToolTip(tip)
+        else:
+            self.viewport().setCursor(Qt.ArrowCursor)
+            self.viewport().setToolTip("")
 
     def mouseReleaseEvent(self, event) -> None:
         if self._drag_page is None:
