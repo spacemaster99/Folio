@@ -18,6 +18,7 @@ Folio is written in Python. It uses [PySide6](https://doc.qt.io/qtforpython-6/) 
 | Comments | A side panel lists every annotation. Click one to jump to it. Double-click to edit its text; Delete removes it |
 | Forms | Fill text fields, checkboxes, radio buttons, combo boxes and list boxes. Fields are tinted on the page, and clicking one moves focus to its editor |
 | Redaction | Mark areas, then **Edit ▸ Apply Redactions** removes the content underneath for good, not just covering it |
+| OCR | **Tools ▸ Recognize Text** makes scanned pages searchable and selectable. Pages look the same: an invisible text layer is added. Runs in the background with a Stop button; skips pages that already have text. English is built in; add other languages by dropping [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast) `.traineddata` files into the languages folder (button in the dialog) |
 | Printing | Pages that don't match the paper's orientation are turned to fill the sheet (like Acrobat's auto portrait/landscape) |
 | Other | Undo/redo for every edit, text selection and copy, opening password-protected PDFs, document properties, drag and drop to open, safe saving (writes a temp file and swaps it in) |
 
@@ -64,7 +65,7 @@ Packaging files:
 QT_QPA_PLATFORM=offscreen pytest
 ```
 
-There are 88 tests. The engine tests cover every document operation, including coordinates on rotated pages. The UI tests drive the real window with mouse events to draw, highlight, select, delete, reorder pages, fill forms, search, undo and save.
+There are 99 tests. The engine tests cover every document operation, including coordinates on rotated pages. The UI tests drive the real window with mouse events to draw, highlight, select, delete, reorder pages, fill forms, search, undo and save.
 
 ## Architecture
 
@@ -89,6 +90,8 @@ Key design rules:
 
 ## Licensing
 
+The bundled OCR language data (`folio/resources/tessdata`, from tesseract-ocr/tessdata_fast) is Apache-2.0; its license is next to it.
+
 PyMuPDF/MuPDF is **AGPL-3.0**, so Folio as distributed with it is AGPL-3.0-or-later (full text in `LICENSE`, also shown by the installer). When you share the installer, link to this source code, for example from the GitHub Release page. Qt (PySide6) is LGPL-3.0; the "one folder" build keeps Qt's DLLs as separate, replaceable files, as the LGPL requires.
 
 If you later want a permissive license (MIT/Apache), write a second backend against `engine/base.py` using **pypdfium2** (Apache/BSD) for rendering and text, plus **pikepdf** (MPL-2.0) for structural edits. The UI would not need to change.
@@ -99,7 +102,7 @@ If you later want a permissive license (MIT/Apache), write a second backend agai
 2. **Moving and resizing annotations**, color and stroke pickers, and an annotation properties panel.
 3. **Form authoring.** Create, move and delete fields, and set their properties.
 4. **Digital signatures.** Sign with a certificate (via pyHanko) and verify existing signatures.
-5. **OCR** for scanned pages (Tesseract through PyMuPDF's OCR support or OCRmyPDF).
+5. **OCR improvements:** detect and fix sideways or upside-down scans, straighten (deskew) crooked scans, and download languages from inside Folio.
 6. **Export and conversion.** Export to images or text, convert images to PDF, compress/optimize, and PDF/A.
 7. **Faster rendering** for large files: render in a background thread with progressive tiles.
 8. **Tabs** for several documents, recent files, code signing, and Mac (.dmg) and Linux (Flatpak/AppImage) builds.

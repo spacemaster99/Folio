@@ -267,3 +267,38 @@ def test_suggested_orientation(tmp_path):
                                  sizes={0: (792, 612), 1: (792, 612)}))
     assert suggested_orientation(doc, range(3)) == QPageLayout.Landscape
     assert suggested_orientation(doc, [2]) == QPageLayout.Portrait
+
+
+# ---- OCR ------------------------------------------------------------------------------
+
+def test_ocr_flow_makes_scan_searchable_and_undoable(qapp, tmp_path, monkeypatch):
+    from test_ocr import make_scan
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.Yes))
+    w = MainWindow()
+    w.show()
+    assert w.open_path(make_scan(tmp_path / "scan.pdf", [0, 90]))
+    assert "scanned document" in w.statusBar().currentMessage()
+
+    def configure(dlg):
+        assert dlg.language.currentData() == "eng"
+        assert dlg.skip_text.isChecked()
+    accept_dialog(monkeypatch, dialogs.OcrDialog, configure)
+    w.ocr_dialog()
+    doc = w.session.document
+    assert doc.has_text(0) and doc.has_text(1)
+    assert "Recognized" in w.statusBar().currentMessage()
+    w.search_box.setText("Invoice")
+    w._search_enter()
+    assert w.search_label.text() == "1 of 2"
+
+    # Running again skips pages that now have text.
+    infos = []
+    monkeypatch.setattr(QMessageBox, "information",
+                        staticmethod(lambda *a, **k: infos.append(a[2])))
+    w.ocr_dialog()
+    assert infos and "already have text" in infos[0]
+
+    w.act_undo.trigger()
+    assert not doc.has_text(0)
+    w.session.undo_stack.setClean()
+    w.close()

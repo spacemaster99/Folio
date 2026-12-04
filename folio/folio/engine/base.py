@@ -227,6 +227,19 @@ class Document(ABC):
     @abstractmethod
     def links(self, index: int) -> list["Link"]: ...
 
+    # ---- OCR -------------------------------------------------------------------
+    @abstractmethod
+    def has_text(self, index: int) -> bool:
+        """True if the page already has (searchable) text."""
+
+    @abstractmethod
+    def ocr_source(self) -> bytes:
+        """The current document as plain PDF bytes, for OCR in a background thread."""
+
+    @abstractmethod
+    def apply_ocr(self, result) -> int:
+        """Lay recognized text over the pages. Returns the number of pages changed."""
+
     # ---- security --------------------------------------------------------------
     @abstractmethod
     def protection(self) -> str | None:

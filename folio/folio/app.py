@@ -84,7 +84,14 @@ def main(argv: list[str] | None = None) -> int:
             s = win.session
             pages = s.document.page_count if s else 0
             ok = s is not None and s.document.render(0, 1.0).width > 0
-            Path(report).write_text(f"{'ok' if ok else 'fail'} pages={pages}\n")
+            # Check the bundled OCR language data loads and recognizes something.
+            try:
+                from folio.engine.ocr import recognize
+                words = sum(recognize(s.document.ocr_source(), [0]).words.values())
+            except Exception as exc:  # report, don't crash
+                words, ok = f"error:{exc}", False
+            ok = ok and isinstance(words, int) and words > 0
+            Path(report).write_text(f"{'ok' if ok else 'fail'} pages={pages} ocr_words={words}\n")
             app.exit(0 if ok else 1)
         QTimer.singleShot(1500, finish)
 

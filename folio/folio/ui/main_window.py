@@ -17,7 +17,8 @@ from folio.engine import (
     PasswordRequired, Rect, combine_files, new_document, open_document, pdf_page_count,
 )
 from folio.ui.dialogs import (
-    CombineDialog, PageNumbersDialog, ProtectDialog, ReplacePagesDialog, WatermarkDialog,
+    CombineDialog, OcrDialog, PageNumbersDialog, ProtectDialog, ReplacePagesDialog,
+    WatermarkDialog,
 )
 from folio.ui.page_view import PageView, Tool
 from folio.ui.panels import CommentsPanel, FormsPanel, ThumbnailPanel
@@ -147,6 +148,8 @@ class MainWindow(QMainWindow):
         self.act_replace = A("Re&place Pages…", self.replace_pages,
                              tip="Replace pages with pages from another PDF")
         self.act_page_numbers = A("Add Page &Numbers…", self.page_numbers_dialog)
+        self.act_ocr = A("&Recognize Text (OCR)…", self.ocr_dialog, "Ctrl+Shift+O",
+                         tip="Make scanned pages searchable and selectable")
         self.act_watermark = A("Add &Watermark…", self.watermark_dialog)
         self.act_prev_page = A("Previous Page", lambda: self.view.go_to_page(self.view.current_page() - 1), "PgUp")
         self.act_next_page = A("Next Page", lambda: self.view.go_to_page(self.view.current_page() + 1), "PgDown")
@@ -167,6 +170,7 @@ class MainWindow(QMainWindow):
             self.act_fit_width, self.act_fit_page, self.act_rot_left, self.act_rot_right,
             self.act_del_pages, self.act_blank, self.act_insert_pdf, self.act_extract,
             self.act_replace, self.act_page_numbers, self.act_watermark, self.act_protect,
+            self.act_ocr,
             self.act_prev_page, self.act_next_page, *self.tool_actions.values(),
         ]
         self.thumbs.context_actions = [self.act_rot_left, self.act_rot_right, None,
@@ -201,6 +205,8 @@ class MainWindow(QMainWindow):
         m = mb.addMenu("&Tools")
         for a in self.tool_actions.values():
             m.addAction(a)
+        m.addSeparator()
+        m.addAction(self.act_ocr)
         m = mb.addMenu("&Help")
         m.addAction(self._action("&About Folio", self.about))
 
@@ -305,6 +311,11 @@ class MainWindow(QMainWindow):
         if session is not None:
             self.view.fit_width()
             fields = session.document.form_fields()
+            doc = session.document
+            if doc.page_count and not any(doc.has_text(i) for i in range(min(doc.page_count, 5))):
+                self.statusBar().showMessage(
+                    "This looks like a scanned document. Tools ▸ Recognize Text makes it "
+                    "searchable.", 10000)
             if fields:
                 self.forms_dock.raise_()
                 self.statusBar().showMessage(
@@ -646,6 +657,45 @@ class MainWindow(QMainWindow):
         if dlg.exec() == QDialog.Accepted:
             v = dlg.values()
             self._run("Add watermark", lambda d: d.add_watermark(**v), structural=False)
+
+    def ocr_dialog(self) -> None:
+        from folio.engine.ocr import available_languages, language_name
+        from folio.ui.ocr_runner import run_ocr
+        langs = {code: language_name(code) for code in available_languages()}
+        if not langs:
+            QMessageBox.warning(self, "Recognize Text",
+                                "No OCR language data was found. Reinstall Folio, or add "
+                                ".traineddata files to the languages folder.")
+            return
+        doc = self.session.document
+        dlg = OcrDialog(doc.page_count, self.thumbs.selected_pages(), langs,
+                        self.settings.value("ocr_language", "eng"), self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        v = dlg.values()
+        self.settings.setValue("ocr_language", v["language"])
+        pages = [i for i in v["pages"] if not (v["skip_text"] and doc.has_text(i))]
+        if not pages:
+            QMessageBox.information(
+                self, "Recognize Text",
+                "All of the chosen pages already have text. Untick “Skip pages that "
+                "already have text” to recognize them anyway.")
+            return
+        outcome = run_ocr(self, doc.ocr_source(), pages, v["language"])
+        if isinstance(outcome, str):
+            QMessageBox.warning(self, "Recognize Text", outcome)
+            return
+        if outcome.pages:
+            self._run("Recognize text", lambda d: d.apply_ocr(outcome), structural=False)
+        words = sum(outcome.words.values())
+        done = f"{len(outcome.pages)} of {len(pages)} page(s)"
+        msg = (f"Recognized {words} words on {done}." if outcome.pages
+               else "No text was found on the chosen pages.")
+        if outcome.cancelled:
+            msg = "Stopped. " + msg
+        self.statusBar().showMessage(msg, 10000)
+        if self._search_term:
+            self._run_search(self._search_term, keep_position=True)
 
     def apply_redactions(self) -> None:
         doc = self.session.document

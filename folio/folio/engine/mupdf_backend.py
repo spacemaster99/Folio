@@ -403,6 +403,30 @@ class MuPDFDocument(Document):
                 out.append(Link(rect, uri=ln["file"]))
         return out
 
+    # ---- OCR -------------------------------------------------------------------
+    def has_text(self, index: int) -> bool:
+        return bool(self._page(index).get_text("text").strip())
+
+    def ocr_source(self) -> bytes:
+        return self._doc.tobytes()
+
+    def apply_ocr(self, result) -> int:
+        count = 0
+        for i, data in sorted(result.pages.items()):
+            if not 0 <= i < self.page_count:
+                continue
+            page = self._page(i)
+            with pymupdf.open("pdf", data) as overlay:
+                # The overlay was made from the page as displayed, so place it on
+                # the unrotated page area turned by the page's rotation.
+                target = page.rect * page.derotation_matrix
+                target.normalize()
+                page.show_pdf_page(target, overlay, 0, rotate=page.rotation)
+            count += 1
+        if count:
+            self._touch()
+        return count
+
     # ---- security ------------------------------------------------------------
     def protection(self) -> str | None:
         sec = self._security

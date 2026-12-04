@@ -428,3 +428,72 @@ class WatermarkDialog(QDialog):
                     fontsize=None if self.auto_size.isChecked() else self.size.value(),
                     angle=self.angle.value(), color=self.color.getRgbF()[:3],
                     opacity=self.opacity.value() / 100, behind=self.behind.isChecked())
+
+
+# ---- OCR ------------------------------------------------------------------------------
+
+class OcrDialog(QDialog):
+    """Choose pages and language for text recognition."""
+
+    def __init__(self, page_count: int, selected: list[int], languages: dict[str, str],
+                 last_language: str = "eng", parent=None):
+        """languages: code → display name of the installed languages."""
+        super().__init__(parent)
+        from folio.engine.ocr import LANGUAGE_DOWNLOAD_URL, user_tessdata_dir
+        self.setWindowTitle("Recognize Text (OCR)")
+        lay = QVBoxLayout(self)
+        intro = QLabel("Makes scanned pages searchable and lets you select and copy their "
+                       "text. The pages look exactly the same; an invisible text layer is "
+                       "added on top.")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+        form = QFormLayout()
+        self.language = QComboBox()
+        for code, name in sorted(languages.items(), key=lambda kv: kv[1]):
+            self.language.addItem(f"{name} ({code})" if name != code else code, code)
+        idx = self.language.findData(last_language)
+        self.language.setCurrentIndex(max(idx, 0))
+        self.second = QComboBox()
+        self.second.addItem("(none)", "")
+        for i in range(self.language.count()):
+            self.second.addItem(self.language.itemText(i), self.language.itemData(i))
+        form.addRow("Language", self.language)
+        form.addRow("Also recognize", self.second)
+        lay.addLayout(form)
+        more = QLabel(f'<small>Need another language? Download its <i>.traineddata</i> file from '
+                      f'<a href="{LANGUAGE_DOWNLOAD_URL}">tessdata_fast</a> into your '
+                      f'languages folder, then reopen this window.</small>')
+        more.setOpenExternalLinks(True)
+        more.setWordWrap(True)
+        lay.addWidget(more)
+        folder = QPushButton("Open Languages Folder")
+        self.languages_dir = user_tessdata_dir()
+
+        def open_folder():
+            from PySide6.QtCore import QUrl
+            from PySide6.QtGui import QDesktopServices
+            self.languages_dir.mkdir(parents=True, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.languages_dir)))
+        folder.clicked.connect(open_folder)
+        row = QHBoxLayout()
+        row.addWidget(folder)
+        row.addStretch()
+        lay.addLayout(row)
+        self.range = PageRangeWidget(page_count, selected)
+        lay.addWidget(self.range)
+        self.skip_text = QCheckBox("Skip pages that already have text")
+        self.skip_text.setChecked(True)
+        self.skip_text.setToolTip("Recognizing a page that already has text would add a "
+                                  "second copy of that text.")
+        lay.addWidget(self.skip_text)
+        self.buttons = _buttons(self, "Recognize")
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(self.language.count() > 0)
+        lay.addWidget(self.buttons)
+
+    def values(self) -> dict:
+        lang = self.language.currentData() or ""
+        extra = self.second.currentData()
+        if extra and extra != lang:
+            lang = f"{lang}+{extra}"
+        return dict(pages=self.range.pages(), language=lang,
+                    skip_text=self.skip_text.isChecked())
