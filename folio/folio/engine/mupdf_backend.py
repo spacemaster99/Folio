@@ -51,10 +51,14 @@ class MuPDFDocument(Document):
                  data: bytes | None = None):
         self.path = path
         self._password = password
+        if data is None and path is not None:
+            # Read the file into memory instead of letting MuPDF keep it open.
+            # On Windows an open file can't be replaced, so "Save" over the
+            # original would fail with "Access is denied".
+            with open(path, "rb") as f:
+                data = f.read()
         if data is not None:
             self._doc = pymupdf.open("pdf", data)
-        elif path is not None:
-            self._doc = pymupdf.open(path)
         else:
             self._doc = pymupdf.open()
         self._unlock()
