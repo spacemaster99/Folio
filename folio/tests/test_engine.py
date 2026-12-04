@@ -1,3 +1,4 @@
+import os
 import pymupdf
 import pytest
 
@@ -206,3 +207,13 @@ def test_inserted_image_is_upright_on_rotated_pages(tmp_path, rotation):
 
     assert px(200, 120) == (255, 0, 0)
     assert px(200, 280) == (255, 255, 255)
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+def test_open_does_not_hold_the_file_open(sample_pdf):
+    # Windows can't replace a file that is still open, which broke "Save".
+    doc = open_document(sample_pdf)
+    held = [os.readlink(f"/proc/self/fd/{fd}") for fd in os.listdir("/proc/self/fd")
+            if os.path.islink(f"/proc/self/fd/{fd}")]
+    assert os.path.realpath(sample_pdf) not in held
+    doc.save()
